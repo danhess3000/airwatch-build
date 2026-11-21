@@ -4,6 +4,8 @@ import SwiftUI
 import UserNotifications
 import UIKit
 
+private let alertVoicePreferenceKey = "alertVoiceIdentifier"
+
 private extension Notification.Name {
     static let airWatchDeviceToken = Notification.Name("AirWatchDeviceToken")
 }
@@ -42,6 +44,9 @@ struct AirWatchApp: App {
     @UIApplicationDelegateAdaptor(AirWatchPushDelegate.self) private var pushDelegate
     @StateObject private var model = AirWatchModel()
     @Environment(\.scenePhase) private var scenePhase
+    @AppStorage(alertVoicePreferenceKey) private var alertVoiceIdentifier = ""
+    @AppStorage("keepScreenAwake") private var keepScreenAwake = false
+    @State private var alertVoices: [AVSpeechSynthesisVoice] = []
 
     var body: some Scene {
         WindowGroup {
@@ -63,6 +68,17 @@ struct AirWatchApp: App {
                                 }
                             }
                             RadarView(status: status)
+                        }
+                        Toggle("Keep screen awake", isOn: $keepScreenAwake)
+                        Picker("Alert voice", selection: $alertVoiceIdentifier) {
+                            Text("System default").tag("")
+                            ForEach(alertVoices, id: \.identifier) { voice in
+                                Text(voiceLabel(voice)).tag(voice.identifier)
+                            }
+                            if !alertVoiceIdentifier.isEmpty,
+                               !alertVoices.contains(where: { $0.identifier == alertVoiceIdentifier }) {
+                                Text("Unavailable voice (using default)").tag(alertVoiceIdentifier)
+                            }
                         }
                         Button("Test spoken factor and clearance") { model.testAlert() }
                             .buttonStyle(.borderedProminent)
@@ -92,11 +108,39 @@ struct AirWatchApp: App {
                 }
                 .navigationTitle("AirWatch")
             }
-            .onAppear { model.start() }
+            .onAppear {
+                activate()
+                updateIdleTimer(for: scenePhase)
+            }
+            .onDisappear { UIApplication.shared.isIdleTimerDisabled = false }
+            .onChange(of: keepScreenAwake) { _, _ in
+                updateIdleTimer(for: scenePhase)
+            }
             .onChange(of: scenePhase) { _, phase in
-                if phase == .active { model.start() }
+                updateIdleTimer(for: phase)
+                if phase == .active { activate() }
                 else { model.stop() }
             }
+        }
+    }
+
+    private func updateIdleTimer(for phase: ScenePhase) {
+        UIApplication.shared.isIdleTimerDisabled = keepScreenAwake && phase == .active
+    }
+
+    private func activate() {
+        alertVoices = AVSpeechSynthesisVoice.speechVoices()
+            .filter { $0.language.hasPrefix("en-") }
+            .sorted { voiceLabel($0).localizedStandardCompare(voiceLabel($1)) == .orderedAscending }
+        model.start()
+    }
+
+    private func voiceLabel(_ voice: AVSpeechSynthesisVoice) -> String {
+        let label = "\(voice.name) · \(voice.language)"
+        switch voice.quality {
+        case .premium: return "\(label) · Premium"
+        case .enhanced: return "\(label) · Enhanced"
+        default: return label
         }
     }
 }
@@ -418,7 +462,7 @@ final class VoiceAlerts: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDel
 
     private func playChime() {
         playback = .chime
-        if chime == nil, let url = Bundle.main.url(forResource: "AirWatchChime", withExtension: "wav") {
+        if chime == nil, let url = Bundle.main.url(forResource: "AirWatchFiveBeepAlert", withExtension: "wav") {
             chime = try? AVAudioPlayer(contentsOf: url)
             chime?.delegate = self
         }
@@ -431,6 +475,9 @@ final class VoiceAlerts: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDel
         playback = .speech
         let text = pending.removeFirst()
         let utterance = AVSpeechUtterance(string: text)
+        if let identifier = UserDefaults.standard.string(forKey: alertVoicePreferenceKey), !identifier.isEmpty {
+            utterance.voice = AVSpeechSynthesisVoice(identifier: identifier)
+        }
         utterance.rate = 0.52
         synthesizer.speak(utterance)
     }

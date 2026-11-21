@@ -14,8 +14,8 @@ targets:
     sources:
     - path: AirWatch/App
       excludes:
-      - AirWatchChime.wav
-    - path: AirWatch/App/AirWatchChime.wav
+      - AirWatchFiveBeepAlert.wav
+    - path: AirWatch/App/AirWatchFiveBeepAlert.wav
       buildPhase: resources
     - AirWatch/Shared
     settings:
