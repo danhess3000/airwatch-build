@@ -405,7 +405,7 @@ final class VoiceAlerts: NSObject, AVSpeechSynthesizerDelegate {
 
     func speak(_ text: String) {
         let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
+        try? session.setCategory(.playback, mode: .voicePrompt, options: [.duckOthers])
         try? session.setActive(true)
         let utterance = AVSpeechUtterance(string: text)
         utterance.rate = 0.52
