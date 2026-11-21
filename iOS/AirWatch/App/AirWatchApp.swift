@@ -395,8 +395,12 @@ final class AirWatchModel: ObservableObject {
 }
 
 @MainActor
-final class VoiceAlerts: NSObject, AVSpeechSynthesizerDelegate {
+final class VoiceAlerts: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDelegate {
     private let synthesizer = AVSpeechSynthesizer()
+    private var chime: AVAudioPlayer?
+    private var pending: [String] = []
+    private enum Playback { case idle, chime, speech }
+    private var playback: Playback = .idle
 
     override init() {
         super.init()
@@ -404,12 +408,39 @@ final class VoiceAlerts: NSObject, AVSpeechSynthesizerDelegate {
     }
 
     func speak(_ text: String) {
+        pending.append(text)
+        guard playback == .idle else { return }
         let session = AVAudioSession.sharedInstance()
         try? session.setCategory(.playback, mode: .voicePrompt, options: [.duckOthers])
         try? session.setActive(true)
+        playChime()
+    }
+
+    private func playChime() {
+        playback = .chime
+        if chime == nil, let url = Bundle.main.url(forResource: "AirWatchChime", withExtension: "wav") {
+            chime = try? AVAudioPlayer(contentsOf: url)
+            chime?.delegate = self
+        }
+        chime?.currentTime = 0
+        if chime?.play() != true { playSpeech() }
+    }
+
+    private func playSpeech() {
+        guard playback == .chime, !pending.isEmpty else { return }
+        playback = .speech
+        let text = pending.removeFirst()
         let utterance = AVSpeechUtterance(string: text)
         utterance.rate = 0.52
         synthesizer.speak(utterance)
+    }
+
+    nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        Task { @MainActor in self.playSpeech() }
+    }
+
+    nonisolated func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: Error?) {
+        Task { @MainActor in self.playSpeech() }
     }
 
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer,
@@ -419,8 +450,21 @@ final class VoiceAlerts: NSObject, AVSpeechSynthesizerDelegate {
 
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer,
                                        didFinish utterance: AVSpeechUtterance) {
-        Task { @MainActor in
+        Task { @MainActor in self.finishSpeech() }
+    }
+
+    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer,
+                                       didCancel utterance: AVSpeechUtterance) {
+        Task { @MainActor in self.finishSpeech() }
+    }
+
+    private func finishSpeech() {
+        guard playback == .speech else { return }
+        if pending.isEmpty {
+            playback = .idle
             try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        } else {
+            playChime()
         }
     }
 }

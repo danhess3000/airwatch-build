@@ -12,7 +12,11 @@ targets:
     type: application
     platform: iOS
     sources:
-    - AirWatch/App
+    - path: AirWatch/App
+      excludes:
+      - AirWatchChime.wav
+    - path: AirWatch/App/AirWatchChime.wav
+      buildPhase: resources
     - AirWatch/Shared
     settings:
       base:
