@@ -52,12 +52,39 @@ let target = try decoder.decode(AirWatchTarget.self, from: Data("""
     """.utf8))
 let update = entry.reminder(at: target, timestamp: 110)
 check(update.spokenText.contains("your 1 o’clock, 1.5 miles, 800 feet, closing"), "reminder must use live position")
-check(update.shouldRemind(after: entry), "newly closing target should be announced early")
+check(update.shouldRemind(after: entry), "closing by at least half a mile should be announced early")
 check(!entry.reminder(at: target, timestamp: 109).shouldRemind(after: entry), "early updates need a minimum interval")
-check(!update.reminder(at: target, timestamp: 139).shouldRemind(after: update), "unchanged target should stay quiet until due")
-check(update.reminder(at: target, timestamp: 140).shouldRemind(after: update), "persistent target needs a periodic reminder")
-let newClock = try decoder.decode(AirWatchTarget.self, from: Data("""
-    {"hex": "a12345", "distance_mi": 1.5, "clock_position": 12, "movement": "closing"}
+check(!update.reminder(at: target, timestamp: 229).shouldRemind(after: update), "unchanged target should stay quiet until due")
+check(update.reminder(at: target, timestamp: 230).shouldRemind(after: update), "persistent target needs a periodic reminder")
+let minorChange = try decoder.decode(AirWatchTarget.self, from: Data("""
+    {"hex": "a12345", "distance_mi": 1.02, "clock_position": 6, "movement": "closing"}
     """.utf8))
-check(!update.reminder(at: newClock, timestamp: 120).shouldRemind(after: update), "one hour across twelve should not trigger an early update")
+check(!update.reminder(at: minorChange, timestamp: 120).shouldRemind(after: update),
+      "a changed bearing and less than half a mile of closing should stay quiet")
+let materiallyCloser = try decoder.decode(AirWatchTarget.self, from: Data("""
+    {"hex": "a12345", "distance_mi": 1.0, "clock_position": 1, "movement": "closing"}
+    """.utf8))
+check(update.reminder(at: materiallyCloser, timestamp: 120).shouldRemind(after: update),
+      "exactly half a mile of closing should trigger an early update")
 print("AirWatch alert formatting and reminder tests passed")
+
+func radarStatus(speed: Double, track: Double, source: String = "gpsd", gpsHealthy: Bool = true) throws -> AirWatchStatus {
+    try decoder.decode(AirWatchStatus.self, from: Data("""
+        {"updated": 100, "status": "ok",
+         "receiver": {"track": \(track), "speed_mps": \(speed), "source": "\(source)"},
+         "health": {"gps": {"healthy": \(gpsHealthy), "faulted": false, "detail": ""}}}
+        """.utf8))
+}
+
+let liveRadar = try radarStatus(speed: 5, track: 90)
+let stoppedRadar = try radarStatus(speed: 0, track: 160)
+let cachedRadar = try radarStatus(speed: 5, track: 170, source: "gpsd_cached")
+let invalidRadar = try radarStatus(speed: 5, track: -1)
+let unhealthyRadar = try radarStatus(speed: 5, track: 180, gpsHealthy: false)
+check(liveRadar.liveCourse(at: 102) == 90, "use the moving vehicle's GPS course")
+check(liveRadar.liveCourse(at: 111) == nil, "ignore old snapshots")
+check(stoppedRadar.liveCourse(at: 102) == nil, "ignore course while stopped")
+check(cachedRadar.liveCourse(at: 102) == nil, "ignore cached GPS fixes")
+check(invalidRadar.liveCourse(at: 102) == nil, "ignore out-of-range tracks")
+check(unhealthyRadar.liveCourse(at: 102) == nil, "ignore unreliable GPS")
+print("AirWatch radar course tests passed")

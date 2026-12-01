@@ -135,15 +135,10 @@ struct AirWatchEvent: Decodable, Identifiable {
 
     func shouldRemind(after previous: AirWatchEvent) -> Bool {
         let elapsed = timestamp - previous.timestamp
-        if elapsed >= 30 { return true }
-        guard elapsed >= 10, movement == "closing" else { return false }
-        if previous.movement != "closing" { return true }
-        if let old = previous.distanceMI, let new = distanceMI, old - new >= 0.5 { return true }
-        if let old = previous.clockPosition, let new = clockPosition {
-            let difference = abs(old - new)
-            return (2...10).contains(difference)
-        }
-        return false
+        if elapsed >= 120 { return true }
+        guard elapsed >= 10, movement == "closing",
+              let old = previous.distanceMI, let new = distanceMI else { return false }
+        return ((old - new) * 100).rounded() >= 50
     }
 
     enum CodingKeys: String, CodingKey {
@@ -164,6 +159,12 @@ struct AirWatchStatus: Decodable {
     let receiver: AirWatchReceiver?
     let interesting: [AirWatchTarget]?
 
+    func liveCourse(at now: Double) -> Double? {
+        guard status == "ok", abs(now - updated) <= 10,
+              health?["gps"]?.healthy != false, health?["gps"]?.faulted != true else { return nil }
+        return receiver?.reliableCourse
+    }
+
     enum CodingKeys: String, CodingKey {
         case updated, status, health, receiver, interesting
         case aircraft1090Count = "aircraft_1090_count"
@@ -174,9 +175,17 @@ struct AirWatchStatus: Decodable {
 struct AirWatchReceiver: Decodable {
     let track: Double?
     let speedMPS: Double?
+    let source: String?
+
+    var reliableCourse: Double? {
+        guard source == nil || source == "gpsd", let track,
+              (0...360).contains(track), let speedMPS,
+              speedMPS.isFinite, speedMPS >= 2.5 else { return nil }
+        return track.truncatingRemainder(dividingBy: 360)
+    }
 
     enum CodingKeys: String, CodingKey {
-        case track
+        case track, source
         case speedMPS = "speed_mps"
     }
 }

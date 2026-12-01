@@ -70,7 +70,7 @@ struct AirWatchApp: App {
                                     }
                                 }
                             }
-                            RadarView(status: status)
+                            RadarView(status: status, lastCourse: model.lastRadarCourse)
                         }
                         Toggle("Keep screen awake", isOn: $keepScreenAwake)
                         Picker("Alert voice", selection: $alertVoiceIdentifier) {
@@ -150,6 +150,8 @@ struct AirWatchApp: App {
 
 private struct RadarView: View {
     let status: AirWatchStatus
+    let lastCourse: Double?
+    @AppStorage("radarCourseUp") private var courseUp = true
 
     private var targets: [AirWatchTarget] {
         (status.interesting ?? []).filter { target in
@@ -158,11 +160,7 @@ private struct RadarView: View {
         }.sorted { ($0.distanceMI ?? 0) < ($1.distanceMI ?? 0) }
     }
 
-    private var course: Double? {
-        guard let speed = status.receiver?.speedMPS, speed >= 2.5,
-              let track = status.receiver?.track else { return nil }
-        return track
-    }
+    private var rotation: Double { courseUp ? lastCourse ?? 0 : 0 }
 
     private var range: Double {
         max(2, ceil((targets.prefix(12).compactMap(\.distanceMI).max() ?? 0) / 2) * 2)
@@ -170,10 +168,14 @@ private struct RadarView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("Nearby aircraft").font(.headline)
-                Spacer()
-                Text(course == nil ? "NORTH UP" : "AHEAD UP")
+            Text("Nearby aircraft").font(.headline)
+            Picker("Radar orientation", selection: $courseUp) {
+                Text("North Up").tag(false)
+                Text("Course Up").tag(true)
+            }
+            .pickerStyle(.segmented)
+            if courseUp && lastCourse == nil {
+                Text("Showing north until GPS has a direction of travel")
                     .font(.caption2).foregroundStyle(.secondary)
             }
             GeometryReader { geometry in
@@ -190,11 +192,23 @@ private struct RadarView: View {
                         path.move(to: CGPoint(x: geometry.size.width / 2 - radius, y: geometry.size.height / 2))
                         path.addLine(to: CGPoint(x: geometry.size.width / 2 + radius, y: geometry.size.height / 2))
                     }.stroke(.secondary.opacity(0.25), lineWidth: 1)
-                    Image(systemName: "location.north.fill")
-                        .foregroundStyle(.blue)
+                    if let lastCourse {
+                        Image(systemName: "location.north.fill")
+                            .rotationEffect(.degrees(lastCourse - rotation))
+                            .foregroundStyle(.blue)
+                    } else {
+                        Circle().fill(.blue).frame(width: 8, height: 8)
+                    }
+                    let north = -rotation * .pi / 180
+                    let compassRadius = radius + 8
+                    Text("N")
+                        .font(.caption2.bold())
+                        .foregroundStyle(.secondary)
+                        .position(x: geometry.size.width / 2 + CGFloat(sin(north)) * compassRadius,
+                                  y: geometry.size.height / 2 - CGFloat(cos(north)) * compassRadius)
                     ForEach(Array(targets.prefix(12))) { target in
                         if let distance = target.distanceMI, let bearing = target.bearing {
-                            let angle = (bearing - (course ?? 0)) * .pi / 180
+                            let angle = (bearing - rotation) * .pi / 180
                             let offset = radius * CGFloat(min(distance / range, 1))
                             Circle()
                                 .fill(target.alertable == true ? .red : .cyan)
@@ -244,6 +258,7 @@ private struct RadarView: View {
 final class AirWatchModel: ObservableObject {
     @Published var connectionState = "Connecting to airwatch-m1…"
     @Published var status: AirWatchStatus?
+    @Published private(set) var lastRadarCourse: Double?
     @Published var events: [AirWatchEvent] = []
     @Published var pairingCode = UserDefaults.standard.string(forKey: "AirWatchPairingCode") ?? ""
     @Published var pushState = "Awaiting Apple push registration"
@@ -310,6 +325,9 @@ final class AirWatchModel: ObservableObject {
             let newStatus = try await get("/api/status", as: AirWatchStatus.self)
             try Task.checkCancellation()
             status = newStatus
+            if let course = newStatus.liveCourse(at: Date().timeIntervalSince1970) {
+                lastRadarCourse = course
+            }
             connectionState = "Pi connected · \(Date(timeIntervalSince1970: newStatus.updated).formatted(date: .omitted, time: .standard))"
             let batch = try await get("/api/events?since=\(cursor ?? 0)", as: EventBatch.self)
             try Task.checkCancellation()
