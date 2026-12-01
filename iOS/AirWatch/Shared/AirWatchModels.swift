@@ -1,5 +1,7 @@
-import ActivityKit
 import Foundation
+
+#if os(iOS)
+import ActivityKit
 
 struct AirWatchAttributes: ActivityAttributes {
     struct ContentState: Codable, Hashable {
@@ -9,6 +11,8 @@ struct AirWatchAttributes: ActivityAttributes {
     }
     var label: String
 }
+
+#endif
 
 struct EventBatch: Decodable {
     let events: [AirWatchEvent]
@@ -47,13 +51,36 @@ struct AirWatchEvent: Decodable, Identifiable {
         [registration, flight, hex?.uppercased()]
             .compactMap { $0?.isEmpty == false ? $0 : nil }.first ?? "aircraft"
     }
+    private static let digitNames = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine"]
+
+    private var aircraftModel: String {
+        let type = aircraftType?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return type.flatMap { $0.isEmpty ? nil : $0 }
+            ?? (airframeClass == "helicopter" ? "Helicopter" : "Aircraft")
+    }
     var aircraftLabel: String {
-        if let agency, !agency.isEmpty { return agency }
-        if airframeClass == "helicopter" { return "Helicopter" }
-        return "Aircraft"
+        [agency, aircraftModel].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " ")
+    }
+    private static func digitName(_ character: Character) -> String? {
+        guard let digit = character.wholeNumberValue, digitNames.indices.contains(digit) else { return nil }
+        return digitNames[digit]
+    }
+    private var spokenAircraft: String {
+        let model = aircraftModel.flatMap { character -> String in
+            if let digit = Self.digitName(character) { return " " + digit + " " }
+            return String(character)
+        }
+        let label = [agency, String(model)].compactMap { $0 }.joined(separator: " ")
+            .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        guard identity != "aircraft" else { return label }
+        let identifier = identity.compactMap { character in
+            Self.digitName(character) ?? (character.isLetter ? String(character).uppercased() : nil)
+        }.joined(separator: " ")
+        return identifier.isEmpty ? label : label + " " + identifier
     }
     var headline: String {
         switch eventType {
+        case "factor_reminder": return "ACTIVE · \(aircraftLabel) \(identity)"
         case "factor_entered": return "FACTOR · \(aircraftLabel) \(identity)"
         case "factor_cleared": return "CLEAR · \(identity)"
         case "health_fault": return "FAULT · \(component?.uppercased() ?? "SYSTEM")"
@@ -73,14 +100,15 @@ struct AirWatchEvent: Decodable, Identifiable {
     }
     var spokenText: String {
         switch eventType {
-        case "factor_cleared": return "\(aircraftLabel) \(identity) is no longer a factor."
-        case "factor_entered":
-            var result = "\(aircraftLabel) \(identity)"
+        case "factor_cleared": return "\(spokenAircraft) is no longer a factor."
+        case "factor_entered", "factor_reminder":
+            let prefix = eventType == "factor_reminder" ? "Still active. " : ""
+            var result = prefix + spokenAircraft
             if let clockPosition { result += ", your \(clockPosition) o’clock" }
             else if let direction, !direction.isEmpty { result += ", \(direction)" }
             if let distanceMI { result += String(format: ", %.1f miles", distanceMI) }
             if let altitudeFT { result += ", \(Int((altitudeFT / 100).rounded() * 100)) feet" }
-            if movement == "closing" { result += ", closing" }
+            if movement == "closing" || movement == "moving away", let movement { result += ", \(movement)" }
             return result + "."
         case "health_fault":
             switch component {
@@ -93,6 +121,31 @@ struct AirWatchEvent: Decodable, Identifiable {
         default: return ""
         }
     }
+    func reminder(at target: AirWatchTarget, timestamp: Double) -> AirWatchEvent {
+        AirWatchEvent(
+            eventID: eventID, eventType: "factor_reminder", timestamp: timestamp,
+            hex: target.hex, flight: target.flight ?? flight, registration: target.registration ?? registration,
+            agency: target.agency ?? agency, airframeClass: target.airframeClass ?? airframeClass,
+            aircraftType: target.aircraftType.flatMap { $0.isEmpty ? nil : $0 } ?? aircraftType,
+            level: level, distanceMI: target.distanceMI, direction: target.direction,
+            altitudeFT: target.altitudeFT, clockPosition: target.clockPosition, movement: target.movement,
+            behavior: nil, component: nil, detail: nil
+        )
+    }
+
+    func shouldRemind(after previous: AirWatchEvent) -> Bool {
+        let elapsed = timestamp - previous.timestamp
+        if elapsed >= 30 { return true }
+        guard elapsed >= 10, movement == "closing" else { return false }
+        if previous.movement != "closing" { return true }
+        if let old = previous.distanceMI, let new = distanceMI, old - new >= 0.5 { return true }
+        if let old = previous.clockPosition, let new = clockPosition {
+            let difference = abs(old - new)
+            return (2...10).contains(difference)
+        }
+        return false
+    }
+
     enum CodingKeys: String, CodingKey {
         case eventID = "event_id", eventType = "event_type", timestamp, hex, flight
         case registration, agency, component, detail, direction, movement, behavior, level
@@ -137,6 +190,11 @@ struct AirWatchTarget: Decodable, Identifiable {
     let bearing: Double?
     let altitudeFT: Double?
     let alertable: Bool?
+    let airframeClass: String?
+    let aircraftType: String?
+    let direction: String?
+    let clockPosition: Int?
+    let movement: String?
 
     var id: String { hex }
     var label: String {
@@ -145,7 +203,9 @@ struct AirWatchTarget: Decodable, Identifiable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case hex, registration, flight, agency, bearing, alertable
+        case hex, registration, flight, agency, bearing, alertable, direction, movement
+        case airframeClass = "airframe_class", aircraftType = "aircraft_type"
+        case clockPosition = "clock_position"
         case distanceMI = "distance_mi"
         case altitudeFT = "altitude_ft"
     }

@@ -35,3 +35,29 @@ var malformed = wav()
 malformed[16] = 255; malformed[17] = 255; malformed[18] = 255; malformed[19] = 127
 check(!SpokenAlertAudio.validWAV(malformed), "oversized chunk accepted")
 print("Spoken alert URL and WAV validation tests passed")
+
+let decoder = JSONDecoder()
+let entry = try decoder.decode(AirWatchEvent.self, from: Data("""
+    {
+        "event_id": 7, "event_type": "factor_entered", "timestamp": 100,
+        "hex": "a12345", "registration": "N1203AB", "agency": "Sheriff",
+        "aircraft_type": "Bell 407", "distance_mi": 2.2, "clock_position": 12
+    }
+    """.utf8))
+check(entry.spokenText.contains("Sheriff Bell four zero seven N one two zero three A B"), "model and identifier should use individual digits")
+check(entry.detailLine.contains("2.2 mi"), "display should preserve the numeric distance")
+let target = try decoder.decode(AirWatchTarget.self, from: Data("""
+    {"hex": "a12345", "distance_mi": 1.5, "clock_position": 1,
+     "movement": "closing", "altitude_ft": 800, "alertable": true}
+    """.utf8))
+let update = entry.reminder(at: target, timestamp: 110)
+check(update.spokenText.contains("your 1 o’clock, 1.5 miles, 800 feet, closing"), "reminder must use live position")
+check(update.shouldRemind(after: entry), "newly closing target should be announced early")
+check(!entry.reminder(at: target, timestamp: 109).shouldRemind(after: entry), "early updates need a minimum interval")
+check(!update.reminder(at: target, timestamp: 139).shouldRemind(after: update), "unchanged target should stay quiet until due")
+check(update.reminder(at: target, timestamp: 140).shouldRemind(after: update), "persistent target needs a periodic reminder")
+let newClock = try decoder.decode(AirWatchTarget.self, from: Data("""
+    {"hex": "a12345", "distance_mi": 1.5, "clock_position": 12, "movement": "closing"}
+    """.utf8))
+check(!update.reminder(at: newClock, timestamp: 120).shouldRemind(after: update), "one hour across twelve should not trigger an early update")
+print("AirWatch alert formatting and reminder tests passed")

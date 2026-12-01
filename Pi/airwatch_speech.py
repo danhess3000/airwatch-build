@@ -31,16 +31,21 @@ def spoken_text(event):
         labels = {"gps": "GPS", "1090": "ten ninety receiver", "978": "nine seventy eight receiver"}
         component = labels.get(event.get("component"), "Receiver")
         return component + (" signal lost." if kind == "health_fault" else " signal restored.")
+    digits = dict(zip("0123456789", "zero one two three four five six seven eight nine".split()))
     identity = str(event.get("registration") or event.get("flight") or event.get("hex") or "").strip()
-    # Separate letters and digits so callsigns aren't pronounced as invented words.
-    identity = " ".join(identity[:20])
-    label = str(event.get("agency") or (
-        "Helicopter" if event.get("airframe_class") == "helicopter" else "Aircraft"))[:60]
+    identity = " ".join(digits.get(c, c.upper()) for c in identity[:20] if c.isalnum())
+    aircraft_type = str(event.get("aircraft_type") or "").strip()[:60]
+    if aircraft_type:
+        model = "".join(f" {digits[c]} " if c in digits else c for c in aircraft_type)
+        model = " ".join(model.split())
+    else:
+        model = "Helicopter" if event.get("airframe_class") == "helicopter" else "Aircraft"
+    label = " ".join(part for part in (str(event.get("agency") or "").strip()[:60], model, identity) if part)
     if kind == "factor_cleared":
-        return f"Clear. {label} {identity} is no longer a factor."
+        return f"Clear. {label} is no longer a factor."
     if kind != "factor_entered":
         return None
-    details = [f"Traffic. {label} {identity}"]
+    details = [f"Traffic. {label}"]
     clock = event.get("clock_position")
     if clock:
         details.append(f"your {clock} o'clock")
@@ -86,7 +91,7 @@ def attach_spoken_audio(event, alert):
                 return
             with tempfile.TemporaryDirectory(dir=folder) as temporary:
                 source = Path(temporary) / "speech.wav"
-                subprocess.run(["espeak-ng", "-v", "en-us", "-s", "175", "-w", str(source), "--stdin"],
+                subprocess.run(["espeak-ng", "-v", "en-us", "-s", "158", "-w", str(source), "--stdin"],
                                input=text.encode("utf-8"), stdout=subprocess.DEVNULL,
                                stderr=subprocess.DEVNULL, timeout=4, check=True)
                 if not valid_wave(source):

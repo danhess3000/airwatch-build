@@ -11,10 +11,10 @@ jobs:
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
-      - name: Test spoken alert validation
+      - name: Test AirWatch alerts
         run: |
           python3 -m unittest discover -s Pi -p 'test_*.py' -v
-          swiftc iOS/AirWatch/VoiceSupport/SpokenAlertAudio.swift iOS/Tests/main.swift -o "$RUNNER_TEMP/speech-tests"
+          swiftc iOS/AirWatch/VoiceSupport/SpokenAlertAudio.swift iOS/AirWatch/Shared/AirWatchModels.swift iOS/Tests/main.swift -o "$RUNNER_TEMP/speech-tests"
           "$RUNNER_TEMP/speech-tests"
       - name: Install XcodeGen
         run: brew install xcodegen

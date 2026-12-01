@@ -1,5 +1,7 @@
 import ActivityKit
 import AVFAudio
+import AudioToolbox
+import CallKit
 import SwiftUI
 import UserNotifications
 import UIKit
@@ -35,7 +37,8 @@ final class AirWatchPushDelegate: NSObject, UIApplicationDelegate, UNUserNotific
                                 willPresent notification: UNNotification,
                                 withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
         // Direct polling already voices foreground events; avoid a duplicate chime.
-        completionHandler([])
+        let isAudioFallback = notification.request.identifier.hasPrefix("airwatch-audio-fallback-")
+        completionHandler(isAudioFallback ? [.banner, .list] : [])
     }
 }
 
@@ -119,7 +122,7 @@ struct AirWatchApp: App {
             .onChange(of: scenePhase) { _, phase in
                 updateIdleTimer(for: phase)
                 if phase == .active { activate() }
-                else { model.stop() }
+                if phase == .background { model.stop() }
             }
         }
     }
@@ -251,6 +254,7 @@ final class AirWatchModel: ObservableObject {
     private var monitorTask: Task<Void, Never>?
     private var cursor: Int?
     private var instanceID: String?
+    private var factors: [String: AirWatchEvent] = [:]
     private let voice = VoiceAlerts()
     private var liveActivity: Activity<AirWatchAttributes>?
     private var lastLiveState: AirWatchAttributes.ContentState?
@@ -304,36 +308,74 @@ final class AirWatchModel: ObservableObject {
     private func refresh() async {
         do {
             let newStatus = try await get("/api/status", as: AirWatchStatus.self)
+            try Task.checkCancellation()
             status = newStatus
             connectionState = "Pi connected · \(Date(timeIntervalSince1970: newStatus.updated).formatted(date: .omitted, time: .standard))"
             let batch = try await get("/api/events?since=\(cursor ?? 0)", as: EventBatch.self)
-            if cursor == nil || batch.latestEventID < cursor! ||
-                (instanceID != nil && batch.instanceID != nil && instanceID != batch.instanceID) {
-                // On first launch or Pi restart, show the history but don't speak old alerts.
-                events = Array(batch.events.suffix(20))
-                cursor = batch.latestEventID
-                instanceID = batch.instanceID
-            } else {
-                for event in batch.events where event.eventID > cursor! {
-                    print("LATENCY PHONE_EVENT id=\(event.eventID) type=\(event.eventType) pi_ts=\(event.timestamp) phone_ts=\(Date().timeIntervalSince1970)")
+            try Task.checkCancellation()
+            let now = Date().timeIntervalSince1970
+            let reset = cursor == nil || batch.latestEventID < (cursor ?? 0) ||
+                (instanceID != nil && batch.instanceID != nil && instanceID != batch.instanceID)
+            let transitions = batch.events.filter { reset || $0.eventID > (cursor ?? 0) }
+            if reset {
+                factors.removeAll()
+                events = Array(transitions.suffix(20))
+            }
+            for event in transitions {
+                if let hex = event.hex {
+                    if event.eventType == "factor_entered" { factors[hex] = event }
+                    if event.eventType == "factor_cleared" { factors.removeValue(forKey: hex) }
+                }
+            }
+            if !reset {
+                for event in transitions {
+                    print("LATENCY PHONE_EVENT id=\(event.eventID) type=\(event.eventType) pi_ts=\(event.timestamp) phone_ts=\(now)")
                     events.append(event)
-                    if !event.spokenText.isEmpty { voice.speak(event.spokenText) }
+                    if event.eventType == "factor_entered", let hex = event.hex,
+                       factors[hex]?.eventID != event.eventID { continue }
+                    if !event.spokenText.isEmpty, abs(now - event.timestamp) <= 15 {
+                        voice.speak(event)
+                    }
                     updateLiveActivity(event)
                 }
                 if events.count > 40 { events.removeFirst(events.count - 40) }
-                cursor = batch.latestEventID
             }
+            cursor = batch.latestEventID
+            instanceID = batch.instanceID
+            remindActiveFactors(from: newStatus, now: now, starting: reset)
             if newStatus.health?["gps"]?.faulted == true {
                 updateLiveActivity(headline: "GPS LOST", detail: "Position alerts suspended", fault: true)
             }
         } catch {
+            guard !Task.isCancelled else { return }
             connectionState = "Pi connection unavailable · \(error.localizedDescription)"
         }
     }
 
+    private func remindActiveFactors(from status: AirWatchStatus, now: Double, starting: Bool) {
+        guard status.status == "ok", status.health?["gps"]?.faulted != true,
+              abs(now - status.updated) <= 10 else { return }
+        for target in status.interesting ?? [] {
+            guard target.alertable == true, target.distanceMI != nil,
+                  let previous = factors[target.hex] else { continue }
+            let reminder = previous.reminder(at: target, timestamp: now)
+            if starting {
+                factors[target.hex] = reminder
+            } else if reminder.shouldRemind(after: previous) {
+                factors[target.hex] = reminder
+                voice.speak(reminder)
+                if hasLiveActivity { updateLiveActivity(reminder) }
+            }
+        }
+    }
+
     func testAlert() {
-        voice.speak("Police helicopter N nine one one Z R, your 2 o’clock, 1.2 miles, 900 feet, closing.")
-        updateLiveActivity(headline: "FACTOR · POLICE HELICOPTER",
+        voice.speak(
+            "Police Bell four zero seven, N nine one one Z R, your 2 o’clock, 1.2 miles, 900 feet, closing.",
+            title: "TEST · Police Bell 407",
+            detail: "2 o’clock · 1.2 mi · 900 ft · closing"
+        )
+        updateLiveActivity(headline: "TEST · Police Bell 407",
                            detail: "2 o’clock · 1.2 mi · 900 ft · closing", fault: false)
     }
 
@@ -440,54 +482,112 @@ final class AirWatchModel: ObservableObject {
 
 @MainActor
 final class VoiceAlerts: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDelegate {
+    private struct Alert {
+        let text: String
+        let title: String
+        let detail: String
+        let aircraft: String?
+        let created: Date
+    }
+
     private let synthesizer = AVSpeechSynthesizer()
+    private let calls = CXCallObserver()
     private var chime: AVAudioPlayer?
-    private var pending: [String] = []
-    private enum Playback { case idle, chime, speech }
-    private var playback: Playback = .idle
+    private var utterance: AVSpeechUtterance?
+    private var current: Alert?
+    private var pending: [Alert] = []
+    private var interruptionObserver: NSObjectProtocol?
 
     override init() {
         super.init()
         synthesizer.delegate = self
+        interruptionObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification, object: nil, queue: .main
+        ) { [weak self] notification in
+            guard notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+                    == AVAudioSession.InterruptionType.began.rawValue else { return }
+            Task { @MainActor in self?.presentInterruptedAlerts() }
+        }
     }
 
-    func speak(_ text: String) {
-        pending.append(text)
-        guard playback == .idle else { return }
+    deinit {
+        if let interruptionObserver { NotificationCenter.default.removeObserver(interruptionObserver) }
+    }
+
+    func speak(_ event: AirWatchEvent) {
+        speak(event.spokenText, title: event.headline, detail: event.detailLine, aircraft: event.hex)
+    }
+
+    func speak(_ text: String, title: String, detail: String, aircraft: String? = nil) {
+        if let aircraft { pending.removeAll { $0.aircraft == aircraft } }
+        pending.append(Alert(text: text, title: title, detail: detail, aircraft: aircraft, created: Date()))
+        playNext()
+    }
+
+    private func playNext() {
+        guard current == nil else { return }
+        pending.removeAll { Date().timeIntervalSince($0.created) > 15 }
+        guard !pending.isEmpty else { return }
         let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playback, mode: .voicePrompt, options: [.duckOthers])
-        try? session.setActive(true)
-        playChime()
-    }
+        guard !calls.calls.contains(where: { !$0.hasEnded }) else {
+            presentInterruptedAlerts()
+            return
+        }
+        do {
+            try session.setCategory(.playback, mode: .voicePrompt, options: [.duckOthers])
+            try session.setActive(true)
+        } catch {
+            presentInterruptedAlerts()
+            return
+        }
 
-    private func playChime() {
-        playback = .chime
-        if chime == nil, let url = Bundle.main.url(forResource: "AirWatchFiveBeepAlert", withExtension: "wav") {
+        current = pending.removeFirst()
+        if let url = Bundle.main.url(forResource: "AirWatchFiveBeepAlert", withExtension: "wav") {
             chime = try? AVAudioPlayer(contentsOf: url)
             chime?.delegate = self
         }
-        chime?.currentTime = 0
         if chime?.play() != true { playSpeech() }
     }
 
     private func playSpeech() {
-        guard playback == .chime, !pending.isEmpty else { return }
-        playback = .speech
-        let text = pending.removeFirst()
-        let utterance = AVSpeechUtterance(string: text)
+        guard let current, utterance == nil else { return }
+        chime = nil
+        let speech = AVSpeechUtterance(string: current.text)
         if let identifier = UserDefaults.standard.string(forKey: alertVoicePreferenceKey), !identifier.isEmpty {
-            utterance.voice = AVSpeechSynthesisVoice(identifier: identifier)
+            speech.voice = AVSpeechSynthesisVoice(identifier: identifier)
         }
-        utterance.rate = 0.52
-        synthesizer.speak(utterance)
+        speech.rate = 0.468
+        utterance = speech
+        synthesizer.speak(speech)
+    }
+
+    private func presentInterruptedAlerts() {
+        let alerts = [current].compactMap { $0 } + pending
+        guard !alerts.isEmpty else { return }
+        current = nil
+        pending.removeAll()
+        chime?.stop()
+        chime = nil
+        utterance = nil
+        synthesizer.stopSpeaking(at: .immediate)
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        AudioServicesPlaySystemSound(kSystemSoundID_Vibrate)
+        for alert in alerts where Date().timeIntervalSince(alert.created) <= 15 {
+            let content = UNMutableNotificationContent()
+            content.title = alert.title
+            content.body = alert.detail
+            let request = UNNotificationRequest(identifier: "airwatch-audio-fallback-\(alert.aircraft ?? UUID().uuidString)",
+                                                content: content, trigger: nil)
+            UNUserNotificationCenter.current().add(request, withCompletionHandler: nil)
+        }
     }
 
     nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
-        Task { @MainActor in self.playSpeech() }
+        Task { @MainActor in if self.chime === player { self.playSpeech() } }
     }
 
     nonisolated func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: Error?) {
-        Task { @MainActor in self.playSpeech() }
+        Task { @MainActor in if self.chime === player { self.playSpeech() } }
     }
 
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer,
@@ -497,21 +597,19 @@ final class VoiceAlerts: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDel
 
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer,
                                        didFinish utterance: AVSpeechUtterance) {
-        Task { @MainActor in self.finishSpeech() }
+        Task { @MainActor in
+            guard self.utterance === utterance else { return }
+            self.utterance = nil
+            self.current = nil
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            self.playNext()
+        }
     }
 
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer,
                                        didCancel utterance: AVSpeechUtterance) {
-        Task { @MainActor in self.finishSpeech() }
-    }
-
-    private func finishSpeech() {
-        guard playback == .speech else { return }
-        if pending.isEmpty {
-            playback = .idle
-            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-        } else {
-            playChime()
+        Task { @MainActor in
+            if self.utterance === utterance { self.presentInterruptedAlerts() }
         }
     }
 }

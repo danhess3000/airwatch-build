@@ -37,18 +37,19 @@ class SpeechTests(unittest.TestCase):
         self.addCleanup(self.env.stop)
         self.event = {"event_type": "factor_entered", "registration": "N123",
                       "distance_mi": 1.2, "altitude_ft": 900, "clock_position": 2,
-                      "movement": "closing"}
+                      "movement": "closing", "aircraft_type": "Bell 407"}
         self.alert = {"aps": {"sound": "default", "alert": {"title": "Traffic"}}}
 
     def test_spoken_details_and_clear(self):
         text = speech.spoken_text(self.event)
-        for value in ("N 1 2 3", "1.2 miles", "900 feet", "2 o'clock", "closing"):
+        for value in ("Bell four zero seven", "N one two three", "1.2 miles", "900 feet", "2 o'clock", "closing"):
             self.assertIn(value, text)
         self.event["event_type"] = "factor_cleared"
         self.assertIn("no longer a factor", speech.spoken_text(self.event))
 
     def test_audio_prepared_and_valid(self):
         def fake_run(command, **kwargs):
+            self.assertEqual(command[command.index("-s") + 1], "158")
             make_wave(Path(command[command.index("-w") + 1]))
         with patch.object(speech.subprocess, "run", side_effect=fake_run):
             speech.attach_spoken_audio(self.event, self.alert)
