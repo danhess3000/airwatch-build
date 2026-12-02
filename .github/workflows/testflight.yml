@@ -14,10 +14,12 @@ jobs:
           printf 'Checked-out commit: %s\n' "$(git rev-parse HEAD)"
           printf 'Workflow commit: %s; ref: %s; run: %s; attempt: %s\n' "$GITHUB_SHA" "$GITHUB_REF" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-      - name: Test spoken alert validation
+      - name: Test AirWatch alerts
         run: |
           python3 -m unittest discover -s Pi -p 'test_*.py' -v
-          swiftc iOS/AirWatch/VoiceSupport/SpokenAlertAudio.swift iOS/Tests/main.swift -o "$RUNNER_TEMP/speech-tests"
+          swiftc iOS/AirWatch/VoiceSupport/SpokenAlertAudio.swift \
+            iOS/AirWatch/Shared/AirWatchModels.swift \
+            iOS/Tests/main.swift -o "$RUNNER_TEMP/speech-tests"
           "$RUNNER_TEMP/speech-tests"
       - name: Install XcodeGen
         run: brew install xcodegen
