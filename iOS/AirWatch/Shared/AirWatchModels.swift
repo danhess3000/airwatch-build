@@ -14,6 +14,63 @@ struct AirWatchAttributes: ActivityAttributes {
 
 #endif
 
+enum AirWatchPreferences {
+    static let keepAwakeKey = "keepScreenAwake"
+    static let appearanceKey = "airWatchAppearance"
+    static let radarCourseUpKey = "radarCourseUp"
+    static let voiceKey = "alertVoiceIdentifier"
+    static let chimeKey = "alertChimeEnabled"
+    static let connectionAlertKey = "connectionAlertsEnabled"
+    static let reminderKey = "activeReminderSeconds"
+    static let closingKey = "closingUpdateSeconds"
+
+    static let reminderOptions = [30, 60, 120, 180, 300]
+    static let closingOptions = [5, 10, 15, 20]
+    static let defaultReminder = 120
+    static let defaultClosing = 10
+
+    static func enabled(_ key: String) -> Bool {
+        UserDefaults.standard.object(forKey: key) as? Bool ?? true
+    }
+}
+
+struct AirWatchReminderTiming {
+    var regular: Int = AirWatchPreferences.defaultReminder
+    var closing: Int = AirWatchPreferences.defaultClosing
+
+    static func load(from defaults: UserDefaults = .standard) -> Self {
+        let regular = defaults.integer(forKey: AirWatchPreferences.reminderKey)
+        let closing = defaults.integer(forKey: AirWatchPreferences.closingKey)
+        return Self(
+            regular: AirWatchPreferences.reminderOptions.contains(regular) ? regular : AirWatchPreferences.defaultReminder,
+            closing: AirWatchPreferences.closingOptions.contains(closing) ? closing : AirWatchPreferences.defaultClosing
+        )
+    }
+}
+
+struct PiLinkHealth {
+    private var failureStarted: TimeInterval?
+    private var isOffline = false
+
+    mutating func recordFailure(at uptime: TimeInterval) -> Bool {
+        if failureStarted == nil { failureStarted = uptime }
+        guard !isOffline, let failureStarted, uptime - failureStarted >= 10 else { return false }
+        isOffline = true
+        return true
+    }
+
+    mutating func recordSuccess() -> Bool {
+        let recovered = isOffline
+        isOffline = false
+        failureStarted = nil
+        return recovered
+    }
+
+    mutating func pause() {
+        failureStarted = nil
+    }
+}
+
 struct EventBatch: Decodable {
     let events: [AirWatchEvent]
     let latestEventID: Int
@@ -133,10 +190,10 @@ struct AirWatchEvent: Decodable, Identifiable {
         )
     }
 
-    func shouldRemind(after previous: AirWatchEvent) -> Bool {
+    func shouldRemind(after previous: AirWatchEvent, timing: AirWatchReminderTiming = .init()) -> Bool {
         let elapsed = timestamp - previous.timestamp
-        if elapsed >= 120 { return true }
-        guard elapsed >= 10, movement == "closing",
+        if elapsed >= Double(timing.regular) { return true }
+        guard elapsed >= Double(timing.closing), movement == "closing",
               let old = previous.distanceMI, let new = distanceMI else { return false }
         return ((old - new) * 100).rounded() >= 50
     }
@@ -159,8 +216,12 @@ struct AirWatchStatus: Decodable {
     let receiver: AirWatchReceiver?
     let interesting: [AirWatchTarget]?
 
+    func isFresh(at now: Double) -> Bool {
+        abs(now - updated) <= 10
+    }
+
     func liveCourse(at now: Double) -> Double? {
-        guard status == "ok", abs(now - updated) <= 10,
+        guard status == "ok", isFresh(at: now),
               health?["gps"]?.healthy != false, health?["gps"]?.faulted != true else { return nil }
         return receiver?.reliableCourse
     }

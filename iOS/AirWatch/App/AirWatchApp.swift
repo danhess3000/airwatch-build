@@ -6,8 +6,6 @@ import SwiftUI
 import UserNotifications
 import UIKit
 
-private let alertVoicePreferenceKey = "alertVoiceIdentifier"
-
 private extension Notification.Name {
     static let airWatchDeviceToken = Notification.Name("AirWatchDeviceToken")
 }
@@ -47,72 +45,29 @@ struct AirWatchApp: App {
     @UIApplicationDelegateAdaptor(AirWatchPushDelegate.self) private var pushDelegate
     @StateObject private var model = AirWatchModel()
     @Environment(\.scenePhase) private var scenePhase
-    @AppStorage(alertVoicePreferenceKey) private var alertVoiceIdentifier = ""
-    @AppStorage("keepScreenAwake") private var keepScreenAwake = false
-    @State private var alertVoices: [AVSpeechSynthesisVoice] = []
+    @AppStorage(AirWatchPreferences.keepAwakeKey) private var keepScreenAwake = false
+    @AppStorage(AirWatchPreferences.appearanceKey) private var appearance = AirWatchAppearance.system
 
     var body: some Scene {
         WindowGroup {
             NavigationStack {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 16) {
-                        Text(model.connectionState)
-                            .font(.headline)
-                        if let status = model.status {
-                            Text(status.status).font(.title3).bold()
-                            Text("1090: \(status.aircraft1090Count ?? 0)  ·  978: \(status.aircraft978Count ?? 0)")
-                            ForEach(["gps", "1090", "978"], id: \.self) { name in
-                                if let item = status.health?[name] {
-                                    HStack {
-                                        Image(systemName: item.faulted ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
-                                            .foregroundStyle(item.faulted ? .red : .green)
-                                        Text("\(name.uppercased()): \(item.detail)")
-                                    }
-                                }
-                            }
-                            RadarView(status: status, lastCourse: model.lastRadarCourse)
-                        }
-                        Toggle("Keep screen awake", isOn: $keepScreenAwake)
-                        Picker("Alert voice", selection: $alertVoiceIdentifier) {
-                            Text("System default").tag("")
-                            ForEach(alertVoices, id: \.identifier) { voice in
-                                Text(voiceLabel(voice)).tag(voice.identifier)
-                            }
-                            if !alertVoiceIdentifier.isEmpty,
-                               !alertVoices.contains(where: { $0.identifier == alertVoiceIdentifier }) {
-                                Text("Unavailable voice (using default)").tag(alertVoiceIdentifier)
+                AirWatchDashboard(model: model)
+                    .navigationTitle("AirWatch")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            NavigationLink {
+                                AirWatchSettingsView(model: model)
+                            } label: {
+                                Image(systemName: "gearshape")
+                                    .accessibilityLabel("Settings")
                             }
                         }
-                        Button("Test spoken factor and clearance") { model.testAlert() }
-                            .buttonStyle(.borderedProminent)
-                        Button("Dismiss current alert") { model.dismissCurrentAlert() }
-                            .buttonStyle(.bordered)
-                            .disabled(!model.hasLiveActivity)
-                        Text(model.liveActivityState)
-                            .font(.caption).foregroundStyle(.secondary)
-                        SecureField("Pi pairing code", text: $model.pairingCode)
-                            .textContentType(.password)
-                        Button("Pair push alerts with Pi") { Task { await model.pair() } }
-                            .buttonStyle(.bordered)
-                        Text(model.pushState).font(.caption)
-                        Text("When locked, spoken push alerts use notification sounds. Enable Sounds for AirWatch and turn Silent Mode off.")
-                            .font(.caption).foregroundStyle(.secondary)
-                        Text("Recent transitions").font(.headline)
-                        ForEach(model.events.reversed()) { event in
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(event.headline).bold()
-                                Text(event.detailLine)
-                                Text(Date(timeIntervalSince1970: event.timestamp), style: .time)
-                                    .font(.caption).foregroundStyle(.secondary)
-                            }.frame(maxWidth: .infinity, alignment: .leading)
-                                .padding().background(.thinMaterial, in: RoundedRectangle(cornerRadius: 12))
-                        }
-                    }.padding()
-                }
-                .navigationTitle("AirWatch")
+                    }
             }
+            .preferredColorScheme(appearance.colorScheme)
             .onAppear {
-                activate()
+                model.start()
                 updateIdleTimer(for: scenePhase)
             }
             .onDisappear { UIApplication.shared.isIdleTimerDisabled = false }
@@ -121,7 +76,7 @@ struct AirWatchApp: App {
             }
             .onChange(of: scenePhase) { _, phase in
                 updateIdleTimer(for: phase)
-                if phase == .active { activate() }
+                if phase == .active { model.start() }
                 if phase == .background { model.stop() }
             }
         }
@@ -130,20 +85,66 @@ struct AirWatchApp: App {
     private func updateIdleTimer(for phase: ScenePhase) {
         UIApplication.shared.isIdleTimerDisabled = keepScreenAwake && phase == .active
     }
+}
 
-    private func activate() {
-        alertVoices = AVSpeechSynthesisVoice.speechVoices()
-            .filter { $0.language.hasPrefix("en-") }
-            .sorted { voiceLabel($0).localizedStandardCompare(voiceLabel($1)) == .orderedAscending }
-        model.start()
+private struct AirWatchDashboard: View {
+    @ObservedObject var model: AirWatchModel
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                Label(model.connectionState, systemImage: model.connectionWarning ? "wifi.exclamationmark" : "dot.radiowaves.left.and.right")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(model.connectionWarning ? Color.orange : Color.primary)
+                if let status = model.status {
+                    RadarView(status: status, lastCourse: model.lastRadarCourse)
+                    receiverHealth(status)
+                }
+                if model.hasLiveActivity {
+                    Button("Dismiss current alert") { model.dismissCurrentAlert() }
+                        .buttonStyle(.bordered)
+                }
+                if !model.events.isEmpty {
+                    Text("Recent alerts").font(.headline)
+                    ForEach(model.events.reversed()) { event in
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(event.headline).font(.subheadline.bold())
+                            if !event.detailLine.isEmpty { Text(event.detailLine).font(.subheadline) }
+                            Text(Date(timeIntervalSince1970: event.timestamp), style: .time)
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding()
+                        .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 12))
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding()
+        }
     }
 
-    private func voiceLabel(_ voice: AVSpeechSynthesisVoice) -> String {
-        let label = "\(voice.name) · \(voice.language)"
-        switch voice.quality {
-        case .premium: return "\(label) · Premium"
-        case .enhanced: return "\(label) · Enhanced"
-        default: return label
+    private func receiverHealth(_ status: AirWatchStatus) -> some View {
+        GroupBox("Receiver health") {
+            VStack(alignment: .leading, spacing: 8) {
+                if status.status != "ok" {
+                    Text(status.status).foregroundStyle(.orange)
+                }
+                ForEach(["gps", "1090", "978"], id: \.self) { name in
+                    if let item = status.health?[name] {
+                        Label {
+                            Text("\(name.uppercased()): \(item.detail)")
+                        } icon: {
+                            Image(systemName: item.healthy && !item.faulted ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                .foregroundStyle(item.healthy && !item.faulted ? .green : .orange)
+                        }
+                    }
+                }
+                Text("1090: \(status.aircraft1090Count ?? 0)  ·  978: \(status.aircraft978Count ?? 0)")
+                    .foregroundStyle(.secondary)
+            }
+            .font(.caption)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 }
@@ -151,7 +152,7 @@ struct AirWatchApp: App {
 private struct RadarView: View {
     let status: AirWatchStatus
     let lastCourse: Double?
-    @AppStorage("radarCourseUp") private var courseUp = true
+    @AppStorage(AirWatchPreferences.radarCourseUpKey) private var courseUp = true
 
     private var targets: [AirWatchTarget] {
         (status.interesting ?? []).filter { target in
@@ -168,12 +169,12 @@ private struct RadarView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Nearby aircraft").font(.headline)
-            Picker("Radar orientation", selection: $courseUp) {
-                Text("North Up").tag(false)
-                Text("Course Up").tag(true)
+            HStack {
+                Text("Nearby aircraft").font(.headline)
+                Spacer()
+                Text(courseUp && lastCourse != nil ? "Course Up" : "North Up")
+                    .font(.caption).foregroundStyle(.secondary)
             }
-            .pickerStyle(.segmented)
             if courseUp && lastCourse == nil {
                 Text("Showing north until GPS has a direction of travel")
                     .font(.caption2).foregroundStyle(.secondary)
@@ -256,17 +257,19 @@ private struct RadarView: View {
 
 @MainActor
 final class AirWatchModel: ObservableObject {
-    @Published var connectionState = "Connecting to airwatch-m1…"
+    @Published var connectionState = "Connecting to the Pi…"
+    @Published private(set) var connectionWarning = false
     @Published var status: AirWatchStatus?
     @Published private(set) var lastRadarCourse: Double?
     @Published var events: [AirWatchEvent] = []
     @Published var pairingCode = UserDefaults.standard.string(forKey: "AirWatchPairingCode") ?? ""
     @Published var pushState = "Awaiting Apple push registration"
     @Published var hasLiveActivity = false
-    @Published var liveActivityState = "No active Live Activity"
 
     private let base = URL(string: "http://172.20.10.2:8099")!
     private var monitorTask: Task<Void, Never>?
+    private var linkHealth = PiLinkHealth()
+    private var announcedConnectionLoss = false
     private var cursor: Int?
     private var instanceID: String?
     private var factors: [String: AirWatchEvent] = [:]
@@ -281,7 +284,6 @@ final class AirWatchModel: ObservableObject {
     init() {
         liveActivity = Activity<AirWatchAttributes>.activities.first
         hasLiveActivity = liveActivity != nil
-        if hasLiveActivity { liveActivityState = "Live Activity active" }
         tokenObserver = NotificationCenter.default.addObserver(
             forName: .airWatchDeviceToken, object: nil, queue: .main
         ) { [weak self] note in
@@ -306,7 +308,8 @@ final class AirWatchModel: ObservableObject {
     func stop() {
         monitorTask?.cancel()
         monitorTask = nil
-        connectionState = "Paused in background · push delivery required"
+        linkHealth.pause()
+        connectionState = "Pi monitoring paused"
     }
 
     private func get<T: Decodable>(_ path: String, as type: T.Type) async throws -> T {
@@ -323,15 +326,27 @@ final class AirWatchModel: ObservableObject {
     private func refresh() async {
         do {
             let newStatus = try await get("/api/status", as: AirWatchStatus.self)
-            try Task.checkCancellation()
-            status = newStatus
-            if let course = newStatus.liveCourse(at: Date().timeIntervalSince1970) {
-                lastRadarCourse = course
-            }
-            connectionState = "Pi connected · \(Date(timeIntervalSince1970: newStatus.updated).formatted(date: .omitted, time: .standard))"
             let batch = try await get("/api/events?since=\(cursor ?? 0)", as: EventBatch.self)
             try Task.checkCancellation()
             let now = Date().timeIntervalSince1970
+            guard newStatus.isFresh(at: now) else {
+                reportConnectionFailure("Pi data is stale")
+                return
+            }
+
+            status = newStatus
+            if let course = newStatus.liveCourse(at: now) {
+                lastRadarCourse = course
+            }
+            connectionState = "Pi connected"
+            connectionWarning = false
+            if linkHealth.recordSuccess(), announcedConnectionLoss {
+                announcedConnectionLoss = false
+                if AirWatchPreferences.enabled(AirWatchPreferences.connectionAlertKey) {
+                    voice.speak("AirWatch connection restored.", title: "Pi connected", detail: "Live monitoring has resumed.")
+                }
+            }
+
             let reset = cursor == nil || batch.latestEventID < (cursor ?? 0) ||
                 (instanceID != nil && batch.instanceID != nil && instanceID != batch.instanceID)
             let transitions = batch.events.filter { reset || $0.eventID > (cursor ?? 0) }
@@ -366,20 +381,32 @@ final class AirWatchModel: ObservableObject {
             }
         } catch {
             guard !Task.isCancelled else { return }
-            connectionState = "Pi connection unavailable · \(error.localizedDescription)"
+            reportConnectionFailure("Pi connection unavailable")
+        }
+    }
+
+    private func reportConnectionFailure(_ message: String) {
+        connectionState = message
+        connectionWarning = true
+        status = nil
+        if linkHealth.recordFailure(at: ProcessInfo.processInfo.systemUptime),
+           AirWatchPreferences.enabled(AirWatchPreferences.connectionAlertKey) {
+            announcedConnectionLoss = true
+            voice.speak("AirWatch warning. Pi data unavailable.",
+                        title: message, detail: "Live aircraft alerts are paused.")
         }
     }
 
     private func remindActiveFactors(from status: AirWatchStatus, now: Double, starting: Bool) {
-        guard status.status == "ok", status.health?["gps"]?.faulted != true,
-              abs(now - status.updated) <= 10 else { return }
+        guard status.status == "ok", status.health?["gps"]?.faulted != true else { return }
+        let timing = AirWatchReminderTiming.load()
         for target in status.interesting ?? [] {
             guard target.alertable == true, target.distanceMI != nil,
                   let previous = factors[target.hex] else { continue }
             let reminder = previous.reminder(at: target, timestamp: now)
             if starting {
                 factors[target.hex] = reminder
-            } else if reminder.shouldRemind(after: previous) {
+            } else if reminder.shouldRemind(after: previous, timing: timing) {
                 factors[target.hex] = reminder
                 voice.speak(reminder)
                 if hasLiveActivity { updateLiveActivity(reminder) }
@@ -405,7 +432,6 @@ final class AirWatchModel: ObservableObject {
         liveActivity = nil
         activityToken = nil
         hasLiveActivity = false
-        liveActivityState = "Dismissed. A new Live Activity starts with the next event while AirWatch is open."
         Task {
             for activity in activities {
                 await activity.end(nil, dismissalPolicy: .immediate)
@@ -441,7 +467,6 @@ final class AirWatchModel: ObservableObject {
                 )
                 if let activity = liveActivity {
                     hasLiveActivity = true
-                    liveActivityState = "Live Activity active"
                     observePushToken(activity)
                 }
             }
@@ -560,7 +585,8 @@ final class VoiceAlerts: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDel
         }
 
         current = pending.removeFirst()
-        if let url = Bundle.main.url(forResource: "AirWatchFiveBeepAlert", withExtension: "wav") {
+        if AirWatchPreferences.enabled(AirWatchPreferences.chimeKey),
+           let url = Bundle.main.url(forResource: "AirWatchFiveBeepAlert", withExtension: "wav") {
             chime = try? AVAudioPlayer(contentsOf: url)
             chime?.delegate = self
         }
@@ -571,7 +597,7 @@ final class VoiceAlerts: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDel
         guard let current, utterance == nil else { return }
         chime = nil
         let speech = AVSpeechUtterance(string: current.text)
-        if let identifier = UserDefaults.standard.string(forKey: alertVoicePreferenceKey), !identifier.isEmpty {
+        if let identifier = UserDefaults.standard.string(forKey: AirWatchPreferences.voiceKey), !identifier.isEmpty {
             speech.voice = AVSpeechSynthesisVoice(identifier: identifier)
         }
         speech.rate = 0.468

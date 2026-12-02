@@ -88,3 +88,35 @@ check(cachedRadar.liveCourse(at: 102) == nil, "ignore cached GPS fixes")
 check(invalidRadar.liveCourse(at: 102) == nil, "ignore out-of-range tracks")
 check(unhealthyRadar.liveCourse(at: 102) == nil, "ignore unreliable GPS")
 print("AirWatch radar course tests passed")
+
+let defaultsSuite = "airwatch-tests-\(UUID().uuidString)"
+let testDefaults = UserDefaults(suiteName: defaultsSuite)!
+check(AirWatchReminderTiming.load(from: testDefaults).regular == 120, "default reminder is two minutes")
+check(AirWatchReminderTiming.load(from: testDefaults).closing == 10, "default closing delay is ten seconds")
+testDefaults.set(60, forKey: AirWatchPreferences.reminderKey)
+testDefaults.set(15, forKey: AirWatchPreferences.closingKey)
+let customTiming = AirWatchReminderTiming.load(from: testDefaults)
+check(!update.reminder(at: target, timestamp: 169).shouldRemind(after: update, timing: customTiming),
+      "custom regular reminder must wait the full interval")
+check(update.reminder(at: target, timestamp: 170).shouldRemind(after: update, timing: customTiming),
+      "custom regular reminder must use the saved setting")
+check(!update.reminder(at: materiallyCloser, timestamp: 124).shouldRemind(after: update, timing: customTiming),
+      "material closing must wait for the user-selected minimum")
+check(update.reminder(at: materiallyCloser, timestamp: 125).shouldRemind(after: update, timing: customTiming),
+      "material closing should alert as soon as the selected minimum passes")
+testDefaults.set(-1, forKey: AirWatchPreferences.reminderKey)
+check(AirWatchReminderTiming.load(from: testDefaults).regular == 120, "invalid settings must fall back to the default")
+testDefaults.removePersistentDomain(forName: defaultsSuite)
+
+var link = PiLinkHealth()
+check(!link.recordFailure(at: 100), "brief request errors should stay quiet")
+check(!link.recordFailure(at: 109), "wait for a sustained Pi connection loss")
+check(!link.recordSuccess(), "a brief connection hiccup should not announce recovery")
+check(!link.recordFailure(at: 111), "a new failure starts a new timer")
+link.pause()
+check(!link.recordFailure(at: 150), "time in the background does not count as connection loss")
+check(link.recordFailure(at: 160), "announce sustained Pi connection loss")
+check(!link.recordFailure(at: 180), "announce only once during an outage")
+check(link.recordSuccess(), "announce recovery after a sustained outage")
+check(!link.recordSuccess(), "announce recovery only once")
+print("AirWatch preferences and Pi connection tests passed")
